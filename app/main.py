@@ -183,56 +183,54 @@ def bronze_employees():
         return jsonify({"error": str(e)}), 500
 
 def silver_employees(df_last_updated):
-    try:
-        temp_table = 'temp_employees'
-        # Creamos window function
-        window_spec = Window.partitionBy("id").orderBy("load_timestamp")
+    temp_table = 'temp_employees'
+    # Creamos window function
+    window_spec = Window.partitionBy("id").orderBy("load_timestamp")
 
-        # Guardamos en tabla temporal los nuevos registros
-        # Qutiamos duplicados en id dentro del mismo batch
-        # Quitamos id, department_id y job_id nulos
-        df_last_updated = df_last_updated.filter(col("id").isNotNull()) \
-            .filter(col("department_id").isNotNull()) \
-            .filter(col("job_id").isNotNull()) \
-            .withColumn("row_number", row_number().over(window_spec)) \
-            .filter("row_number = 1") \
-            .drop("row_number")
-        
-        df_last_updated.write \
-            .format("jdbc") \
-            .options(**JDBC_OPTIONS) \
-            .option("dbtable", temp_table) \
-            .mode("overwrite") \
-            .save()
-        
-        connection = pymysql.connect(**mysql_config)
-        cursor = connection.cursor()
-        
-        
-        # Aplicamos UPSERT, Solo tiene en cuenta los ultimos registros agregados en el ultimo file, 
-        # Si el id es nuevo, lo inserta, si ya existe, lo actualiza con el ultimo dato.
-        merge_query = f"""
-            INSERT INTO hired_employees 
-            SELECT * FROM {temp_table}
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                department_id = VALUES(department_id),
-                job_id = VALUES(job_id),
-                load_timestamp = VALUES(load_timestamp)
-        """
-        
-        cursor.execute(merge_query)
-        connection.commit()
-        
-        # Limpiamos la tabla temporal
-        cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
-        connection.commit()
-        
-        cursor.close()
-        connection.close()
-        
-    except Exception as e:
-        return str(e)
+    # Guardamos en tabla temporal los nuevos registros
+    # Qutiamos duplicados en id dentro del mismo batch
+    # Quitamos id, department_id y job_id nulos
+    df_last_updated = df_last_updated.filter(col("id").isNotNull()) \
+        .filter(col("department_id").isNotNull()) \
+        .filter(col("job_id").isNotNull()) \
+        .withColumn("row_number", row_number().over(window_spec)) \
+        .filter("row_number = 1") \
+        .drop("row_number")
+    
+    df_last_updated.write \
+        .format("jdbc") \
+        .options(**JDBC_OPTIONS) \
+        .option("dbtable", temp_table) \
+        .mode("overwrite") \
+        .save()
+    
+    connection = pymysql.connect(**mysql_config)
+    cursor = connection.cursor()
+    
+    
+    # Aplicamos UPSERT, Solo tiene en cuenta los ultimos registros agregados en el ultimo file, 
+    # Si el id es nuevo, lo inserta, si ya existe, lo actualiza con el ultimo dato.
+    merge_query = f"""
+        INSERT INTO hired_employees 
+        SELECT * FROM {temp_table}
+        ON DUPLICATE KEY UPDATE
+            name = VALUES(name),
+            department_id = VALUES(department_id),
+            job_id = VALUES(job_id),
+            load_timestamp = VALUES(load_timestamp)
+    """
+    
+    cursor.execute(merge_query)
+    connection.commit()
+    
+    # Limpiamos la tabla temporal
+    cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
+    connection.commit()
+    
+    cursor.close()
+    connection.close()
+    
+    return str(e)
 
 @app.route('/query-1')
 def query_1():
