@@ -1,4 +1,4 @@
-# La imagen de la API solo necesita el codigo de app/ y requirements.txt
+# The API image only needs the code in app/ and requirements.txt
 .git
 .gitignore
 **/__pycache__
@@ -9,7 +9,7 @@ venv
 .idea
 .DS_Store
 
-# Los CSV se suben por curl, init.sql lo monta el contenedor de MySQL y docs/ es documentacion
+# CSV files are uploaded via curl, init.sql is mounted by the MySQL container, and docs/ is documentation
 data/
 db/
 docs/

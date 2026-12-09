@@ -7,7 +7,7 @@ from render import render_table
 import pymysql
 
 app = Flask(__name__)
-# Crear SparkSession
+# Create SparkSession
 spark = SparkSession.builder \
     .appName("spark_api") \
     .config("spark.jars.packages", "mysql:mysql-connector-java:8.0.33") \
@@ -20,7 +20,7 @@ JDBC_OPTIONS = {
     "password": "flask_pass"
 }
 
-# Conexion directa a myql para realizar querys
+# Direct connection to MySQL to run queries
 mysql_config = {
     'host': 'db', 
     'user': 'flask_user',
@@ -28,19 +28,19 @@ mysql_config = {
     'database': 'flask_db'
 }
 
-# Schema de la tabla jobs
+# Schema of the jobs table
 schema_jobs = StructType([
     StructField("id", IntegerType(), True),
     StructField("job", StringType(), True)
 ])
 
-# Schema de la tabla departaments
+# Schema of the departments table
 schema_departments = StructType([
     StructField("id", IntegerType(), True),
     StructField("department", StringType(), True)
 ])
 
-# Schema de la tabla hired_employees, agrego load_timestamp para manejar los registros actuales
+# Schema of the hired_employees table; load_timestamp was added to track the current records
 schema_employees = StructType([
     StructField("id", IntegerType(), True),
     StructField("name", StringType(), True),
@@ -50,7 +50,7 @@ schema_employees = StructType([
     StructField("load_timestamp",TimestampType(), True),
 ])
 
-# Diccionario con schemas para reutilizar en funciones
+# Dictionary of schemas to reuse in functions
 schemas = {
     'jobs': schema_jobs,
     'departments': schema_departments,
@@ -92,29 +92,29 @@ def db_check():
     
 @app.route('/upload-files-truncate', methods=['POST'])
 def upload_files_truncate():
-    # Validamos que el file exista y tenga el nombre correcto
+    # Validate that the file exists and has the correct name
     test_result = validators.validate_file(request.files)
     if test_result is not None:
         return jsonify({"error": test_result}), 400
     
     try:
-        # Creamos window function
+        # Create window function
         window_spec = Window.partitionBy("id").orderBy("id")
-        # Obtenemos el archivo del request
+        # Get the file from the request
         file = request.files['file']
         file_name = file.filename
         if file_name not in ['jobs.csv','departments.csv']:
             return jsonify({"error": 'Solo puede usar este endopoint para jobs.csv o departments.csv'}), 400
             
         table = file_name.split('.')[0]
-        # Guardamos temporalmente en este path y 
+        # Temporarily save to this path and 
         temp_path = f"/tmp/temp_{file_name}"
         file.save(temp_path)
 
-        # Elegimos schema correcto
+        # Choose the correct schema
         schema = schemas[table]
 
-        # Leemos la data, usando schema definido antes, y quitamos duplicados en la columna id
+        # Read the data using the schema defined above, and remove duplicates in the id column
         df = spark.read.format("csv") \
             .option("header", "false") \
             .schema(schema) \
@@ -123,7 +123,7 @@ def upload_files_truncate():
             .filter("row_number = 1") \
             .drop("row_number")
         
-        # Truncamos tabla (ASUMO que la tabla JOBS no se modificara seguido, es decir, se cargara una sola vez, por eso truncamos)
+        # Truncate the table (I ASSUME the JOBS table will not change often, i.e. it is loaded only once, which is why we truncate it)
         df.write \
             .format("jdbc") \
             .options(**JDBC_OPTIONS) \
@@ -140,30 +140,30 @@ def upload_files_truncate():
 
 @app.route('/process-employees',methods=['POST'])
 def bronze_employees():
-    # Validamos que el file exista y tenga el nombre correcto
+    # Validate that the file exists and has the correct name
     test_result = validators.validate_file(request.files)
     if test_result is not None:
         return jsonify({"error": test_result}), 400
     
     try:
         
-        # Obtenemos el archivo del request
+        # Get the file from the request
         file = request.files['file']
         if file.filename != 'hired_employees.csv':
             return jsonify({"error": "Solo puede usar este endopoint para hired_employees.csv"}), 400
 
-        # Guardamos temporalmente en este path
+        # Temporarily save to this path
         temp_path = f"/tmp/temp_hired_employees.csv"
         file.save(temp_path)
 
-        # Leemos la data
+        # Read the data
         df = spark.read.format("csv") \
             .option("header", "false") \
             .schema(schema_employees) \
             .load(temp_path)  \
             .withColumn("load_timestamp", current_timestamp())
 
-        # Escribimos tal cual vino en batchs de 1000 registros en la tabla HISTORICA,
+        # Write the data exactly as received, in batches of 1000 records, to the HISTORICAL table,
         df.write \
             .format("jdbc") \
             .options(**JDBC_OPTIONS) \
@@ -184,12 +184,12 @@ def bronze_employees():
 
 def silver_employees(df_last_updated):
     temp_table = 'temp_employees'
-    # Creamos window function
+    # Create window function
     window_spec = Window.partitionBy("id").orderBy("load_timestamp")
 
-    # Guardamos en tabla temporal los nuevos registros
-    # Qutiamos duplicados en id dentro del mismo batch
-    # Quitamos id, department_id y job_id nulos
+    # Save the new records to a temporary table
+    # Remove duplicate ids within the same batch
+    # Remove rows with null id, department_id and job_id
     df_last_updated = df_last_updated.filter(col("id").isNotNull()) \
         .filter(col("department_id").isNotNull()) \
         .filter(col("job_id").isNotNull()) \
@@ -208,8 +208,8 @@ def silver_employees(df_last_updated):
     cursor = connection.cursor()
     
     
-    # Aplicamos UPSERT, Solo tiene en cuenta los ultimos registros agregados en el ultimo file, 
-    # Si el id es nuevo, lo inserta, si ya existe, lo actualiza con el ultimo dato.
+    # Apply UPSERT. It only considers the latest records added in the last file, 
+    # If the id is new, insert it; if it already exists, update it with the latest data.
     merge_query = f"""
         INSERT INTO hired_employees 
         SELECT * FROM {temp_table}
@@ -223,7 +223,7 @@ def silver_employees(df_last_updated):
     cursor.execute(merge_query)
     connection.commit()
     
-    # Limpiamos la tabla temporal
+    # Clean up the temporary table
     cursor.execute(f"DROP TABLE IF EXISTS {temp_table}")
     connection.commit()
     
@@ -265,8 +265,8 @@ def query_1():
 @app.route('/query-2')
 def query_2():
     try:
-        # Primero calculo el promedio de la cantidad de empleados por departmento
-        # Necesito saber cuantos empleados hay por departmento
+        # First, calculate the average number of employees hired per department
+        # I need to know how many employees each department hired
         query_count = """
         SELECT AVG(aux.cantidad)
         FROM 
@@ -282,7 +282,7 @@ def query_2():
             .load() \
             .collect()[0][0]
         
-        # Traigo los datos y filtro el count segun el promedio antes calculado.
+        # Fetch the data and filter the count using the average calculated above.
         query = f"""SELECT d.id as id, d.department as department, count(e.id) as hired
         FROM departments as d 
         JOIN hired_employees as e ON e.department_id = d.id

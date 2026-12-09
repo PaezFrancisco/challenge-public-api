@@ -1,7 +1,7 @@
 PART 1 - CONTEXT
 
 Hello, today we are going to work on a task based on a Data Engineering challenge.
-We are going to split this video into three parts: first the context of the challenge and the solution, then finding the first issue, and finally applying the solution.
+We are going to split this video into four parts: first the context of the challenge and the solution, then finding the first issue, then applying the solution with the judgment calls behind it, and finally testing it and reading the results.
 
 So, let's begin with the context.
 The challenge asks us to read three different source files and store them in tables in any database engine. All ingestion must be idempotent, and it must store clean, quality data.
@@ -34,127 +34,77 @@ $ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process
 Now let's compare the counts:
 
 $ docker exec -it flask_mysql mysql -uflask_user -pflask_pass flask_db
-mysql> SELECT count(*) FROM hired_employees_historical;
-mysql> SELECT count(*) FROM hired_employees;
+mysql> SELECT count(*) FROM hired_employees_historical;   -- 1999
+mysql> SELECT count(*) FROM hired_employees;              -- 1962
 
-The historical table has every row from the file, but the final table has fewer. Those rows disappeared with no trace. The current code filters out rows with null id, department_id or job_id, and removes duplicate ids, without recording why. Also, silver_employees catches exceptions and returns the error as a string, so the endpoint can still answer as a success.
+The historical table has every row from the file, 1999. The final table has 1962. That is 37 rows that disappeared with no trace. The current code drops rows with a null id, department_id or job_id, and removes duplicate ids, without recording why.
+
+
 So the first issue is that we lose data silently and cannot audit it.
 
 
 PART 3 - APPLYING THE SOLUTION
 
-The solution has three parts. First, a new table, hired_employees_rejected, stores every discarded row with its reason. Second, each row gets a reject_reason: missing id, department_id, job_id or datetime, or duplicate_id for extra copies of an id. Third, we reconcile the counts: rows read must equal rows loaded plus rows rejected, or the job fails.
+The solution has three parts. First, a new table, hired_employees_rejected, stores every discarded row with its reason. Second, each row gets a reject_reason: missing_id, missing_department_id, missing_job_id, missing_datetime, or duplicate_id for extra copies of an id. Third, we reconcile the counts: rows read must equal rows loaded plus rows rejected, or the job fails.
 
 Step 1: add the new table.
 [ACTION: Click init.sql, click at the end of the last line, press Enter twice, and paste the CREATE TABLE hired_employees_rejected statement.]
 init.sql only runs on a fresh volume, which is why we reset later.
 
 Step 2: add the imports.
-[ACTION: Click main.py, go to line 4, and add when and lit to the pyspark.sql.functions import.]
+[ACTION: Click main.py, go to line 4, and add when, lit and monotonic_increasing_id to the pyspark.sql.functions import.]
 
-from pyspark.sql.functions import row_number, current_timestamp, col, when, lit
+from pyspark.sql.functions import row_number, current_timestamp, col, when, lit, monotonic_increasing_id
 
 Step 3: replace silver_employees.
-[ACTION: In main.py, click on line 185, Shift+click on line 235, paste the new function, and save with Cmd+S.]
-The new function tags each row, marks the duplicates, splits valid from rejected, checks the reconciliation, and appends the rejected rows to hired_employees_rejected. The valid rows still go through the temp table and the upsert. There is no try/except anymore, so errors now return a 500 instead of a fake success.
-
-Step 4: reset the environment and reprocess.
-[ACTION: In the first terminal, stop the containers with Ctrl+C if they are running.]
-
-$ docker-compose down -v && docker-compose up
-
-The -v flag deletes the volume, so init.sql runs again with the new table.
-Then, from the root of the repo, process the file again:
-
-$ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
-
-
-VALIDATION
-
-Now let's read the rejected rows, grouped by reason:
-
-mysql> SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
-
-And let's check the reconciliation. Historical should equal the final table plus the rejected table:
-
-mysql> SELECT count(*) FROM hired_employees_historical;
-mysql> SELECT count(*) FROM hired_employees;
-mysql> SELECT count(*) FROM hired_employees_rejected;
-
-Every row is now either loaded or rejected with a reason. Nothing disappears silently, and we can audit every run, because rejected rows are appended with their load timestamp.
-
-That's it for today. Thanks for watching.
-
-1. SETUP
-docker compose up
-curl GET http://localhost:8080/db-check
-curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
-
-2. Check original rows vs final rows in silver
-docker exec -it flask_mysql mysql -uflask_user -pflask_pass flask_db
-SELECT count(*) from hired_employees_historical;
-SELECT count(*) from hired_employees;
-
-3. New table in init.sql
-
-CREATE TABLE hired_employees_rejected (
-    id INT,
-    name VARCHAR(255),
-    datetime VARCHAR(50),
-    department_id INT,
-    job_id INT,
-    reject_reason VARCHAR(50),
-    load_timestamp TIMESTAMP
-);
-
-4.  Add new imports to main.py
-
-from pyspark.sql.functions import row_number, current_timestamp, col, when, lit
-
-5. Replace silver table 
+[ACTION: In main.py, click on line 185, Shift+click on line 233 (the last line of the old function), paste the new function, and save with Cmd+S.]
+The new function gives each row its position in the file, tags each row with a reject reason, marks the duplicates, splits valid from rejected, checks the reconciliation, and appends the rejected rows to hired_employees_rejected. The valid rows still go through the temp table and the upsert. A failed reconciliation stops the job.
 
 def silver_employees(df_last_updated):
     temp_table = 'temp_employees'
 
-    # 1) Motivo de rechazo por fila (null = fila valida).
-    #    Si una fila tiene varios problemas, queda el primero de la cadena.
-    #    Ojo: con el modo PERMISSIVE, un valor que Spark no puede parsear (ej: "abc" en job_id)
-    #    tambien llega como null, asi que "missing" significa vacio o invalido.
-    df = df_last_updated.withColumn(
+    # 0) Position of each row in the file. "First" below means first in the file.
+    df = df_last_updated.withColumn("file_order", monotonic_increasing_id())
+
+    # 1) Rejection reason per row (null = valid row).
+    #    If a row has several problems, the first one in the chain is kept.
+    #    Note: with PERMISSIVE mode, a value Spark cannot parse (e.g. "abc" in job_id)
+    #    also comes in as null, so "missing" means empty or invalid.
+    df = df.withColumn(
         "reject_reason",
         when(col("id").isNull(), "missing_id")
         .when(col("department_id").isNull(), "missing_department_id")
         .when(col("job_id").isNull(), "missing_job_id")
-        .when(col("datetime").isNull(), "missing_datetime")  # regla nueva: borrala si solo queres registrar lo que ya se descartaba
+        .when(col("datetime").isNull(), "missing_datetime")
     )
 
-    # 2) Ids duplicados dentro del mismo archivo: queda la primera fila valida, el resto se rechaza.
-    #    asc_nulls_first ordena primero las filas sin motivo (las validas) dentro de cada id.
-    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("load_timestamp"))
+    # 2) Duplicate ids within the same file: the first valid occurrence in file order is kept,
+    #    the rest are rejected. Valid rows sort first (asc_nulls_first), then by file_order.
+    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("file_order"))
     df = df.withColumn("row_number", row_number().over(window_spec)) \
         .withColumn("reject_reason",
                     when(col("reject_reason").isNull() & (col("row_number") > 1), lit("duplicate_id"))
                     .otherwise(col("reject_reason"))) \
         .drop("row_number") \
         .cache()
-    # cache: el df se usa en varios conteos y escrituras. Sin cache Spark lo recalcula en cada una y,
-    # como la window empata en load_timestamp, un duplicado podria quedar cargado Y rechazado.
+    # cache: the df is used in several counts and writes. Without cache Spark recomputes it each time,
+    # and the reject reasons could come out different on each pass.
 
     df_valid = df.filter(col("reject_reason").isNull()) \
         .select("id", "name", "datetime", "department_id", "job_id", "load_timestamp")
     df_rejected = df.filter(col("reject_reason").isNotNull()) \
         .select("id", "name", "datetime", "department_id", "job_id", "reject_reason", "load_timestamp")
 
-    # 3) Reconciliacion: todo lo que entra sale cargado o rechazado
+    # 3) Reconciliation: everything that comes in goes out either loaded or rejected
     rows_read = df.count()
     rows_loaded = df_valid.count()
     rows_rejected = df_rejected.count()
     if rows_read != rows_loaded + rows_rejected:
-        raise ValueError(f"Reconciliacion fallida: leidas={rows_read} cargadas={rows_loaded} rechazadas={rows_rejected}")
+        raise ValueError(f"Reconciliation failed: read={rows_read} loaded={rows_loaded} rejected={rows_rejected}")
     rejected_by_reason = {row["reject_reason"]: row["count"]
                           for row in df_rejected.groupBy("reject_reason").count().collect()}
 
-    # 4) Rechazadas con su motivo. Append: cada carga suma sus rechazos y se distinguen por load_timestamp
+    # 4) Rejected rows with their reason. Append: each load adds its rejects, told apart by load_timestamp
     df_rejected.write \
         .format("jdbc") \
         .options(**JDBC_OPTIONS) \
@@ -162,7 +112,7 @@ def silver_employees(df_last_updated):
         .mode("append") \
         .save()
 
-    # 5) Validas: igual que antes, tabla temporal + UPSERT
+    # 5) Valid rows: same as before, temp table + UPSERT
     df_valid.write \
         .format("jdbc") \
         .options(**JDBC_OPTIONS) \
@@ -173,7 +123,7 @@ def silver_employees(df_last_updated):
     connection = pymysql.connect(**mysql_config)
     cursor = connection.cursor()
 
-    # Si el id es nuevo, lo inserta; si ya existe, lo actualiza con el ultimo dato.
+    # If the id is new, insert it; if it already exists, update it with the latest data.
     merge_query = f"""
         INSERT INTO hired_employees
         SELECT * FROM {temp_table}
@@ -200,17 +150,143 @@ def silver_employees(df_last_updated):
         "rejected_by_reason": rejected_by_reason,
     }
 
-6. Docker compose down, and up
 
+JUDGMENT CALLS (say each one on camera, with the reason)
+
+[SAY: Judgment call 1 - which row wins when an id repeats.]
+[SAY: Inside one file, the first valid occurrence wins, in file order. Later copies are rejected as duplicate_id. Load_timestamp cannot decide this: every row of one load gets the same current_timestamp(), so ordering by it would pick a copy at random. The file_order column is the only signal we have for "first".]
+[SAY: Across files the rule is different. A later file overwrites an existing id, because of the upsert. So within one file the first copy wins, and across files the latest load wins.]
+
+[SAY: Judgment call 2 - missing_datetime is our own rule.]
+[SAY: The challenge asks for clean data, and the quarter queries need a date. A row with no date cannot be placed in a quarter, so we reject it. It costs 14 rows in this file. If you want to keep those rows, delete the missing_datetime line. The reconciliation still holds.]
+
+[SAY: Judgment call 3 - a value Spark cannot parse counts as missing.]
+[SAY: PERMISSIVE mode turns a bad integer into null, so "abc" in job_id and an empty job_id both show up as missing_job_id. We lose the detail. We gain that no row with a broken key is kept in the final table.]
+
+[SAY: Judgment call 4 - fail loudly, and keep the rejected table append-only.]
+[SAY: If the counts do not reconcile, the job raises and the endpoint returns a 500. It does not return a success that hides the problem. Rejected rows are appended on every load, so the rejected table is an audit trail of every run. hired_employees is the table that must stay idempotent. The rejected table grows with each run, on purpose.]
+
+
+PART 4 - RESET, RUN, AND TEST
+
+Step 4: reset the environment and reprocess.
+[ACTION: In the first terminal, stop the containers with Ctrl+C if they are running.]
+
+$ docker-compose down -v && docker-compose up
+
+The -v flag deletes the volume, so init.sql runs again with the new table.
+Then, from the root of the repo, process the file again:
+
+$ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
+
+[SAY: Read the JSON response out loud: rows_read 1999, rows_loaded 1948, rows_rejected 51. Then say the check: 1999 read equals 1948 loaded plus 51 rejected.]
+
+VALIDATION
+
+Now let's read the rejected rows, grouped by reason:
+
+mysql> SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
+-- missing_department_id 21
+-- missing_job_id        16
+-- missing_datetime      14
+-- duplicate_id           0   (this file has no repeated ids)
+
+And let's check the reconciliation. On the first load, historical should equal the final table plus the rejected table:
+
+mysql> SELECT count(*) FROM hired_employees_historical;    -- 1999
+mysql> SELECT count(*) FROM hired_employees;               -- 1948
+mysql> SELECT count(*) FROM hired_employees_rejected;      -- 51
+
+[SAY: 1999 read, 1948 loaded, 51 rejected. Nothing is missing, and every rejected row has a reason.]
+
+TEST A - the two queries from the challenge goal.
+[ACTION: Open the browser at http://localhost:8080/query-1, then http://localhost:8080/query-2. Then run the same in the terminal.]
+
+$ curl http://localhost:8080/query-1
+$ curl http://localhost:8080/query-2
+
+[SAY: These two queries read only hired_employees, so the rejected rows do not change them.]
+
+TEST B - idempotency: load the same file twice.
+[ACTION: Run the same POST again, without resetting.]
+
+$ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
+
+Expected after the second load:
+mysql> SELECT count(*) FROM hired_employees_historical;    -- 3998 (appended again)
+mysql> SELECT count(*) FROM hired_employees;               -- 1948 (no new rows, upsert only)
+mysql> SELECT count(*) FROM hired_employees_rejected;      -- 102 (appended again)
+
+[SAY: The final table did not grow. The same ids were updated, not inserted again. Historical and rejected grew by one copy of the file, because both are append-only by design. That is why the reconciliation check is only valid on the first load.]
+
+TEST C - duplicate ids. The sample file has none, so we make a small one.
+[ACTION: Outside the repo, create a folder called dup-test with a file named hired_employees.csv. The endpoint requires that exact file name.]
+
+9001,First copy,2021-01-05T10:00:00Z,1,1
+9001,Second copy,2021-01-06T10:00:00Z,1,1
+9002,Other person,2021-01-07T10:00:00Z,2,2
+
+$ cd dup-test && curl -X POST -F "file=@hired_employees.csv" http://localhost:8080/process-employees
+$ cd <repo root>
+
+Expected: rows_read 3, rows_loaded 2, rows_rejected 1, rejected_by_reason {"duplicate_id": 1}.
+mysql> SELECT name FROM hired_employees WHERE id = 9001;                     -- First copy
+mysql> SELECT reject_reason, name FROM hired_employees_rejected WHERE id = 9001;  -- duplicate_id, Second copy
+
+[SAY: The first copy in the file wins, and the second copy is rejected with its reason.]
+
+Reset after the tests, so the test rows are gone:
+$ docker-compose down -v && docker-compose up
+
+
+STEP-BY-STEP COMMANDS (quick reference)
+
+1. SETUP
+docker compose up
+curl http://localhost:8080/db-check
+
+2. Check original rows vs final rows (current code: expect 1999 and 1962)
+docker exec -it flask_mysql mysql -uflask_user -pflask_pass flask_db
+SELECT count(*) FROM hired_employees_historical;
+SELECT count(*) FROM hired_employees;
+
+3. New table in init.sql
+
+CREATE TABLE hired_employees_rejected (
+    id INT,
+    name VARCHAR(255),
+    datetime VARCHAR(50),
+    department_id INT,
+    job_id INT,
+    reject_reason VARCHAR(50),
+    load_timestamp TIMESTAMP
+);
+
+4. Add the new imports to main.py
+
+from pyspark.sql.functions import row_number, current_timestamp, col, when, lit, monotonic_increasing_id
+
+5. Replace silver_employees (lines 185 to 233 in the current file) with the function from PART 3, Step 3.
+
+6. Reset and start
 docker-compose down -v && docker-compose up
 
-7. Process the file
+7. Process the file (from the repo root)
+curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
+Expected: rows_read 1999, rows_loaded 1948, rows_rejected 51
 
-cd app/files
-curl -X POST -F "file=@hired_employees.csv" http://localhost:8080/process-employees
+8. Reconciliation and reasons
+SELECT count(*) FROM hired_employees_historical;     -- 1999
+SELECT count(*) FROM hired_employees;                -- 1948
+SELECT count(*) FROM hired_employees_rejected;       -- 51
+SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
 
-8. Read table
+9. The two challenge queries
+curl http://localhost:8080/query-1
+curl http://localhost:8080/query-2
 
-docker exec -it flask_mysql mysql -uflask_user -pflask_pass flask_db
+10. Idempotency: load the same file again
+curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
+Expected: hired_employees still 1948, historical 3998, rejected 102
 
- SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
+11. Duplicate ids: load dup-test/hired_employees.csv (see TEST C), then reset with docker-compose down -v && docker-compose up

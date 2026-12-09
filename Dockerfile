@@ -2,14 +2,14 @@ FROM python:3.11-slim-bookworm
 
 ENV OPENSSL_armcap=0
 
-# Instalar Java (lo necesita PySpark) y procps
+# Install Java (required by PySpark) and procps
 RUN apt-get update && \
     apt-get install -y --no-install-recommends openjdk-17-jre-headless procps && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copiar e instalar dependencias (en una capa aparte para aprovechar la cache)
+# Copy and install dependencies (in a separate layer to take advantage of the cache)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
