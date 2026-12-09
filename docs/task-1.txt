@@ -1,7 +1,7 @@
 PART 1 - CONTEXT
 
 Hello, today we are going to work on a task based on a Data Engineering challenge.
-We are going to split this video into four parts: first the context of the challenge and the solution, then finding the first issue, then applying the solution with the judgment calls behind it, and finally testing it and reading the results.
+We are going to split this video into four parts: first the context of the challenge and the solution, then finding the first issue, then applying the solution and saying the four judgment calls while the function is on screen, and finally testing those calls against hired_employees_rejected.
 
 So, let's begin with the context.
 The challenge asks us to read three different source files and store them in tables in any database engine. All ingestion must be idempotent, and it must store clean, quality data.
@@ -45,7 +45,7 @@ So the first issue is that we lose data silently and cannot audit it.
 
 PART 3 - APPLYING THE SOLUTION
 
-The solution has three parts. First, a new table, hired_employees_rejected, stores every discarded row with its reason. Second, each row gets a reject_reason: missing_id, missing_department_id, missing_job_id, missing_datetime, or duplicate_id for extra copies of an id. Third, we reconcile the counts: rows read must equal rows loaded plus rows rejected, or the job fails.
+The solution has three parts. First, a new table, hired_employees_rejected, stores every discarded row with its reason. Second, each row gets a reject_reason: missing_id, missing_name, missing_department_id, missing_job_id, missing_datetime, or duplicate_id for extra copies of an id. Third, we reconcile the counts: rows read must equal rows loaded plus rows rejected, or the job fails.
 
 Step 1: add the new table.
 [ACTION: Click init.sql, click at the end of the last line, press Enter twice, and paste the CREATE TABLE hired_employees_rejected statement.]
@@ -63,22 +63,22 @@ The new function tags each row with a reject reason, marks the duplicates, split
 def silver_employees(df):
     temp_table = 'temp_employees'
 
-
     # 1) Rejection reason per row (null = valid row).
     #    If a row has several problems, the first one in the chain is kept.
-    #    Note: with PERMISSIVE mode, a value Spark cannot parse (e.g. "abc" in job_id)
-    #    also comes in as null, so "missing" means empty or invalid.
+    #    A hire with no name is rejected: the final table keeps complete records.
     df = df.withColumn(
         "reject_reason",
         when(col("id").isNull(), "missing_id")
+        .when(col("name").isNull(), "missing_name")
         .when(col("department_id").isNull(), "missing_department_id")
         .when(col("job_id").isNull(), "missing_job_id")
         .when(col("datetime").isNull(), "missing_datetime")
     )
 
-    # 2) Duplicate ids: the first valid occurrence (by load_timestamp) is kept, the rest are rejected.
-    #    Valid rows sort first (asc_nulls_first), then by load_timestamp.
-    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("load_timestamp"))
+    # 2) Duplicate ids: one valid row per id is kept.
+    #    Valid rows sort first, then the earlier load_timestamp.
+    #    The later copies are rejected as duplicate_id.
+    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("load_timestamp").asc())
     df = df.withColumn("row_number", row_number().over(window_spec)) \
         .withColumn("reject_reason",
                     when(col("reject_reason").isNull() & (col("row_number") > 1), lit("duplicate_id"))
@@ -102,7 +102,7 @@ def silver_employees(df):
     rejected_by_reason = {row["reject_reason"]: row["count"]
                           for row in df_rejected.groupBy("reject_reason").count().collect()}
 
-    # 4) Rejected rows with their reason. Append: each load adds its rejects, told apart by load_timestamp
+    # 4) Rejected rows with their reason. Append: each load adds its rejects to the audit table.
     df_rejected.write \
         .format("jdbc") \
         .options(**JDBC_OPTIONS) \
@@ -148,21 +148,31 @@ def silver_employees(df):
         "rejected_by_reason": rejected_by_reason,
     }
 
+[ACTION: Leave the function on screen. Do not switch away. Scroll to the missing_name line.]
 
-JUDGMENT CALLS (say each one on camera, with the reason)
+[SAY: Judgment call 1 - missing_name is a reason we added.]
+[SAY: A hire with no name is not a clean record, so we reject it. The queries never read the name, but hired_employees should not keep an unnamed person. Name is checked right after id, so a row that is also missing something else keeps that earlier reason. This file has 19 rows whose only problem is the name. We will see them in hired_employees_rejected.]
 
-[SAY: Judgment call 1 - which row wins when an id repeats.]
-[SAY: Inside one file, the window orders by load_timestamp. Later copies are rejected as duplicate_id. Caveat: every row of one load gets the same current_timestamp(), so inside one file the choice between copies is a tie and Spark picks one of them.]
-[SAY: Across files the rule is different. A later file overwrites an existing id, because of the upsert. So across files the latest load wins.]
+[ACTION: Scroll to the missing_department_id and missing_job_id lines.]
 
-[SAY: Judgment call 2 - missing_datetime is our own rule.]
-[SAY: The challenge asks for clean data, and the quarter queries need a date. A row with no date cannot be placed in a quarter, so we reject it. It costs 14 rows in this file. If you want to keep those rows, delete the missing_datetime line. The reconciliation still holds.]
+[SAY: Judgment call 2 - the old silent drop now has a reason.]
+[SAY: Query 1 and query 2 join on department_id and job_id, so a row with either one empty cannot be used. The old code dropped those rows and stored nothing. They now go to hired_employees_rejected as missing_department_id or missing_job_id. That is the gap of 37. The table will show 21 and 16.]
 
-[SAY: Judgment call 3 - a value Spark cannot parse counts as missing.]
-[SAY: PERMISSIVE mode turns a bad integer into null, so "abc" in job_id and an empty job_id both show up as missing_job_id. We lose the detail. We gain that no row with a broken key is kept in the final table.]
+[ACTION: Scroll to the missing_datetime line.]
 
-[SAY: Judgment call 4 - fail loudly, and keep the rejected table append-only.]
-[SAY: If the counts do not reconcile, the job raises and the endpoint returns a 500. It does not return a success that hides the problem. Rejected rows are appended on every load, so the rejected table is an audit trail of every run. hired_employees is the table that must stay idempotent. The rejected table grows with each run, on purpose.]
+[SAY: Judgment call 3 - missing_datetime is a reason we added.]
+[SAY: The quarter queries need a date. A row with no date cannot be placed in a quarter, so we reject it. The old code kept those rows, which is why the final table used to be 1962. This file has 14 of them. If you want those 14 back in hired_employees, delete this line. The reconciliation still holds.]
+
+[ACTION: Scroll to the window_spec, then down to ON DUPLICATE KEY UPDATE.]
+
+[SAY: Judgment call 4 - which row wins when an id repeats.]
+[SAY: Inside this file, a valid row wins over a row that already has a reject reason. The window orders reject_reason with nulls first, so the bad row keeps its own reason. It is not relabeled duplicate_id.]
+[SAY: If two valid rows share an id, the earlier load_timestamp stays in hired_employees. The later one is written to hired_employees_rejected as duplicate_id. Inside a single load every row gets the same current_timestamp(), so that key is a tie and Spark keeps one of them. This file has no repeated id, so that count will be 0. The duplicate test is where we see a rejected copy.]
+[SAY: Across files, the upsert wins. A later load overwrites that id in hired_employees. The old version is not written to the rejected table. The rejected table only stores the copies this load did not keep.]
+
+[ACTION: Scroll to the reconciliation check, then to the append into hired_employees_rejected.]
+
+[SAY: Same call, the other half. If the counts do not reconcile, the job raises and the endpoint returns a 500. It does not return a success that hides the problem. Rejected rows are appended on every load, so the rejected table is an audit of every run. hired_employees is the table that stays idempotent. The second load is where we see that.]
 
 
 PART 4 - RESET, RUN, AND TEST
@@ -177,25 +187,28 @@ Then, from the root of the repo, process the file again:
 
 $ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
 
-[SAY: Read the JSON response out loud: rows_read 1999, rows_loaded 1948, rows_rejected 51. Then say the check: 1999 read equals 1948 loaded plus 51 rejected.]
+[SAY: Read the JSON response out loud: rows_read 1999, rows_loaded 1929, rows_rejected 70. Then say the check: 1999 read equals 1929 loaded plus 70 rejected.]
 
 VALIDATION
 
 Now let's read the rejected rows, grouped by reason:
 
 mysql> SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
--- missing_department_id 21
--- missing_job_id        16
--- missing_datetime      14
--- duplicate_id           0   (this file has no repeated ids)
+-- missing_name            19
+-- missing_department_id   21
+-- missing_job_id          16
+-- missing_datetime        14
+-- duplicate_id             0   (this file has no repeated ids)
+
+[SAY: Point at each count. missing_name 19 is judgment call 1. missing_department_id 21 and missing_job_id 16 are judgment call 2, and 21 plus 16 is the old gap of 37. missing_datetime 14 is judgment call 3. duplicate_id 0 is judgment call 4 on this file, because no id is repeated.]
 
 And let's check the reconciliation. On the first load, historical should equal the final table plus the rejected table:
 
 mysql> SELECT count(*) FROM hired_employees_historical;    -- 1999
-mysql> SELECT count(*) FROM hired_employees;               -- 1948
-mysql> SELECT count(*) FROM hired_employees_rejected;      -- 51
+mysql> SELECT count(*) FROM hired_employees;               -- 1929
+mysql> SELECT count(*) FROM hired_employees_rejected;      -- 70
 
-[SAY: 1999 read, 1948 loaded, 51 rejected. Nothing is missing, and every rejected row has a reason.]
+[SAY: 1999 read, 1929 loaded, 70 rejected. 21 plus 16 plus 14 plus 19 is 70. Nothing is missing, and every rejected row has a reason.]
 
 TEST A - the two queries from the challenge goal.
 [ACTION: Open the browser at http://localhost:8080/query-1, then http://localhost:8080/query-2. Then run the same in the terminal.]
@@ -212,10 +225,10 @@ $ curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process
 
 Expected after the second load:
 mysql> SELECT count(*) FROM hired_employees_historical;    -- 3998 (appended again)
-mysql> SELECT count(*) FROM hired_employees;               -- 1948 (no new rows, upsert only)
-mysql> SELECT count(*) FROM hired_employees_rejected;      -- 102 (appended again)
+mysql> SELECT count(*) FROM hired_employees;               -- 1929 (no new rows, upsert only)
+mysql> SELECT count(*) FROM hired_employees_rejected;      -- 140 (appended again)
 
-[SAY: The final table did not grow. The same ids were updated, not inserted again. Historical and rejected grew by one copy of the file, because both are append-only by design. That is why the reconciliation check is only valid on the first load.]
+[SAY: This is the other half of judgment call 4. The final table did not grow. The same ids were updated, not inserted again. Historical and rejected grew by one copy of the file, because the rejected table is append-only on purpose. hired_employees stayed idempotent. The reconciliation check is only valid on the first load.]
 
 TEST C - duplicate ids. The sample file has none, so we make a small one.
 [ACTION: Outside the repo, create a folder called dup-test with a file named hired_employees.csv. The endpoint requires that exact file name.]
@@ -228,10 +241,10 @@ $ cd dup-test && curl -X POST -F "file=@hired_employees.csv" http://localhost:80
 $ cd <repo root>
 
 Expected: rows_read 3, rows_loaded 2, rows_rejected 1, rejected_by_reason {"duplicate_id": 1}.
-mysql> SELECT name FROM hired_employees WHERE id = 9001;                     -- First copy
-mysql> SELECT reject_reason, name FROM hired_employees_rejected WHERE id = 9001;  -- duplicate_id, Second copy
+mysql> SELECT COUNT(*) FROM hired_employees WHERE id = 9001;                      -- 1
+mysql> SELECT reject_reason, COUNT(*) FROM hired_employees_rejected WHERE id = 9001;  -- duplicate_id, 1
 
-[SAY: The first copy in the file wins, and the second copy is rejected with its reason.]
+[SAY: This is judgment call 4 on the rejected table. One copy stays in hired_employees. The other copy is here, with duplicate_id. That is the copy that lost.]
 
 Reset after the tests, so the test rows are gone:
 $ docker-compose down -v && docker-compose up
@@ -271,12 +284,12 @@ docker-compose down -v && docker-compose up
 
 7. Process the file (from the repo root)
 curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
-Expected: rows_read 1999, rows_loaded 1948, rows_rejected 51
+Expected: rows_read 1999, rows_loaded 1929, rows_rejected 70
 
 8. Reconciliation and reasons
 SELECT count(*) FROM hired_employees_historical;     -- 1999
-SELECT count(*) FROM hired_employees;                -- 1948
-SELECT count(*) FROM hired_employees_rejected;       -- 51
+SELECT count(*) FROM hired_employees;                -- 1929
+SELECT count(*) FROM hired_employees_rejected;       -- 70
 SELECT reject_reason, COUNT(*) FROM hired_employees_rejected GROUP BY reject_reason;
 
 9. The two challenge queries
@@ -285,6 +298,6 @@ curl http://localhost:8080/query-2
 
 10. Idempotency: load the same file again
 curl -X POST -F "file=@data/hired_employees.csv" http://localhost:8080/process-employees
-Expected: hired_employees still 1948, historical 3998, rejected 102
+Expected: hired_employees still 1929, historical 3998, rejected 140
 
 11. Duplicate ids: load dup-test/hired_employees.csv (see TEST C), then reset with docker-compose down -v && docker-compose up
