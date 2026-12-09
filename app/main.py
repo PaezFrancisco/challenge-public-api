@@ -230,7 +230,7 @@ def silver_employees(df_last_updated):
     cursor.close()
     connection.close()
     
-    return str(e)
+    return True
 
 @app.route('/query-1')
 def query_1():
