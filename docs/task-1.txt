@@ -60,10 +60,9 @@ Step 3: replace silver_employees.
 [ACTION: In main.py, click on line 185, Shift+click on line 233 (the last line of the old function), paste the new function, and save with Cmd+S.]
 The new function tags each row with a reject reason, marks the duplicates, splits valid from rejected, checks the reconciliation, and appends the rejected rows to hired_employees_rejected. The valid rows still go through the temp table and the upsert. A failed reconciliation stops the job.
 
-def silver_employees(df_last_updated):
+def silver_employees(df):
     temp_table = 'temp_employees'
 
-    df = df_last_updated
 
     # 1) Rejection reason per row (null = valid row).
     #    If a row has several problems, the first one in the chain is kept.
