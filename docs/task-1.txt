@@ -52,19 +52,18 @@ Step 1: add the new table.
 init.sql only runs on a fresh volume, which is why we reset later.
 
 Step 2: add the imports.
-[ACTION: Click main.py, go to line 4, and add when, lit and monotonic_increasing_id to the pyspark.sql.functions import.]
+[ACTION: Click main.py, go to line 4, and add when and lit to the pyspark.sql.functions import.]
 
-from pyspark.sql.functions import row_number, current_timestamp, col, when, lit, monotonic_increasing_id
+from pyspark.sql.functions import row_number, current_timestamp, col, when, lit
 
 Step 3: replace silver_employees.
 [ACTION: In main.py, click on line 185, Shift+click on line 233 (the last line of the old function), paste the new function, and save with Cmd+S.]
-The new function gives each row its position in the file, tags each row with a reject reason, marks the duplicates, splits valid from rejected, checks the reconciliation, and appends the rejected rows to hired_employees_rejected. The valid rows still go through the temp table and the upsert. A failed reconciliation stops the job.
+The new function tags each row with a reject reason, marks the duplicates, splits valid from rejected, checks the reconciliation, and appends the rejected rows to hired_employees_rejected. The valid rows still go through the temp table and the upsert. A failed reconciliation stops the job.
 
 def silver_employees(df_last_updated):
     temp_table = 'temp_employees'
 
-    # 0) Position of each row in the file. "First" below means first in the file.
-    df = df_last_updated.withColumn("file_order", monotonic_increasing_id())
+    df = df_last_updated
 
     # 1) Rejection reason per row (null = valid row).
     #    If a row has several problems, the first one in the chain is kept.
@@ -78,9 +77,9 @@ def silver_employees(df_last_updated):
         .when(col("datetime").isNull(), "missing_datetime")
     )
 
-    # 2) Duplicate ids within the same file: the first valid occurrence in file order is kept,
-    #    the rest are rejected. Valid rows sort first (asc_nulls_first), then by file_order.
-    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("file_order"))
+    # 2) Duplicate ids: the first valid occurrence (by load_timestamp) is kept, the rest are rejected.
+    #    Valid rows sort first (asc_nulls_first), then by load_timestamp.
+    window_spec = Window.partitionBy("id").orderBy(col("reject_reason").asc_nulls_first(), col("load_timestamp"))
     df = df.withColumn("row_number", row_number().over(window_spec)) \
         .withColumn("reject_reason",
                     when(col("reject_reason").isNull() & (col("row_number") > 1), lit("duplicate_id"))
@@ -154,8 +153,8 @@ def silver_employees(df_last_updated):
 JUDGMENT CALLS (say each one on camera, with the reason)
 
 [SAY: Judgment call 1 - which row wins when an id repeats.]
-[SAY: Inside one file, the first valid occurrence wins, in file order. Later copies are rejected as duplicate_id. Load_timestamp cannot decide this: every row of one load gets the same current_timestamp(), so ordering by it would pick a copy at random. The file_order column is the only signal we have for "first".]
-[SAY: Across files the rule is different. A later file overwrites an existing id, because of the upsert. So within one file the first copy wins, and across files the latest load wins.]
+[SAY: Inside one file, the window orders by load_timestamp. Later copies are rejected as duplicate_id. Caveat: every row of one load gets the same current_timestamp(), so inside one file the choice between copies is a tie and Spark picks one of them.]
+[SAY: Across files the rule is different. A later file overwrites an existing id, because of the upsert. So across files the latest load wins.]
 
 [SAY: Judgment call 2 - missing_datetime is our own rule.]
 [SAY: The challenge asks for clean data, and the quarter queries need a date. A row with no date cannot be placed in a quarter, so we reject it. It costs 14 rows in this file. If you want to keep those rows, delete the missing_datetime line. The reconciliation still holds.]
@@ -264,7 +263,7 @@ CREATE TABLE hired_employees_rejected (
 
 4. Add the new imports to main.py
 
-from pyspark.sql.functions import row_number, current_timestamp, col, when, lit, monotonic_increasing_id
+from pyspark.sql.functions import row_number, current_timestamp, col, when, lit
 
 5. Replace silver_employees (lines 185 to 233 in the current file) with the function from PART 3, Step 3.
 
