@@ -1,11 +1,57 @@
-PART 1 - CONTEXT
-
 Hello, today we are going to work on a task based on a Data Engineering challenge.
-We are going to split this video into four parts: first the context of the challenge and the solution, then finding the first issue, then applying the solution and saying the four judgment calls while the function is on screen, and finally testing those calls against hired_employees_rejected.
+
+i will diagnose why records are lost when ingesting hired_employees.csv into a Flask + Spark + MySQL pipeline, then change the ingestion so every input row is either loaded into hired_employees 
+or stored in a new hired_employees_rejected table with one reason from a fixed list. 
+On camera I will reconcile rows read = rows loaded + rows rejected on the original synthetic CSV, with zero unexplained rows, and show the effect on query-1 and query-2.
+
+We are going to split this video into four parts: 
+- first the context of the challenge and the solution already implemented, we will review both the code and the proccess that ingests the hired_employees table
+- then finding the firsts issue, then applying the fix for those, saying the judgment calls
+- Testing those calls against hired_employees_rejected.
+- And finally validate how has this improve the effect on both querys
 
 So, let's begin with the context.
 The challenge asks us to read three different source files and store them in tables in any database engine. All ingestion must be idempotent, and it must store clean, quality data.
-The solution uses Cursor, Docker, Flask, Spark and MySQL. It is split into two Docker containers: one runs MySQL, the other runs the Flask app with Spark. The Flask app exposes endpoints, and we send POST requests to start each ingestion. Today we only focus on hired_employees.
+The solution uses Cursor, Docker, Flask, Spark and MySQL. It is split into two Docker containers: one runs MySQL, the other runs the Flask app with Spark. 
+The Flask app exposes endpoints, and we send POST requests to start each ingestion. Today we only focus on hired_employees.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 [ACTION: Click the Explorer icon at the top of the left activity bar. Expand the db folder and click init.sql.]
 Here we see all the DDL. For hired_employees there are two tables: hired_employees_historical keeps the raw data, and hired_employees holds the final data. So the process first appends the raw data to the historical table, then transforms and deduplicates it into the final table. That is a good way to keep the pipeline idempotent.
